@@ -1421,7 +1421,7 @@ The order has effects. `coreStore` and `webhooks` call `strapi.get('models')` in
 4. `strapi.app.register({ strapi })` runs, if the application defines it.
 5. `convertCustomFieldType()` replaces each custom field attribute type with its underlying type.
 
-At the end of this phase, the registries are full. The database is not ready. `strapi.db` exists, but it has no models. `strapi.db.query(uid)` throws `Model <uid> not found`. The HTTP routes do not exist yet.
+At the end of this phase, the registries are full. The database is not ready. `strapi.db` exists, but it has no models. `strapi.db.query(uid)` throws `Model <uid> not found: the database is not initialized yet.`, followed by where to query from. `strapi.documents(uid)` and `strapi.store` do not query the database, but `strapi.documents(uid).<action>()` and `strapi.store.get`, `set` and `delete` call `db.query`, so they throw the same error. `db.init()` sets the state that selects this message, not `isLoaded`, which stays `false` through all of `bootstrap`. After `db.init()`, an unknown model throws `Model <uid> not found`. The HTTP routes do not exist yet.
 
 #### Loaders
 
@@ -1453,7 +1453,7 @@ The `admin` `register` runs before any plugin or API `register`, because provide
 `strapi.bootstrap()` runs these steps:
 
 1. It configures the global HTTP proxy from `server.proxy`.
-2. It builds the database models from all content types and components, plus the entries of the `models` registry.
+2. It checks that every component listed by a dynamic zone is registered, and throws if one is not. Then it builds the database models from all content types and components, plus the entries of the `models` registry.
 3. It calls `strapi.db.init({ models })`.
 4. It reads the previous content-type schemas from the core store, if the core store table exists.
 5. It calls the `strapi::content-types.beforeSync` hook with `{ oldContentTypes, contentTypes }`.
@@ -1507,6 +1507,8 @@ If `start()` catches an error, it calls `stopWithError()`. This logs the error a
 A second `destroy()` waits for the shutdown already in progress. After that shutdown succeeds, another `destroy()` returns immediately. If shutdown throws, a later `destroy()` continues from the step that failed, so a closed database is not skipped. `destroyOnSignal` calls `destroy()` on the first `SIGTERM` or `SIGINT` and then calls `process.exit()`. It ignores the next signals.
 
 `strapi develop` also calls `destroy()` in its worker when a step fails after `load()`, for example a TypeScript compile error. The worker stays alive and keeps watching files, with two exceptions. If that `destroy()` throws, the worker sends `stop` to the primary and exits with code 1. A failure in `start()` never reaches this path, because develop does not await `start()`: `start()` calls `stopWithError()` itself. If `destroy()` throws during a restart, the worker sends neither `killed` nor `stop` and does not exit by itself: what happens next depends on how the process handles the unhandled rejection. Step 7 removed the `disconnect` listener that the `node:cluster` module adds to make a worker exit when its primary goes away, so develop adds it back. See [develop](../packages/core/strapi/commands/02-develop.md).
+
+After `destroy()`, a query fails with `Unable to acquire a connection: the database connection was closed by destroy().` The client throws a new `Error` with that message, with the knex error as its `cause`. A second `destroy()` keeps the same error and `cause`. A document service call fails with `Cannot run strapi.documents('<uid>').<action>(): Strapi is not available (it was destroyed or never created).`: the document service reads `global.strapi`, which step 8 deleted. The first `strapi.documents(uid)` call for a uid creates its repository, which also reads `global.strapi`, so it fails with `Cannot run strapi.documents('<uid>'): Strapi is not available (it was destroyed or never created).` The same message applies to a document service whose `global.strapi` was never set, for example in a unit test. Only calls that already failed are affected, but the thrown value changes, not only its message: it is a new `Error`, with the original `ReferenceError` as its `cause`. `strapi.db.query(uid)` itself still returns a repository.
 
 `destroy()` can run on an instance that did not finish `load()`. For example, `strapi build` and `strapi develop --no-watch-admin` create an instance only to read the configuration, and a signal can arrive during `load()`. A provider `destroy` must not assume that its `register` ran.
 
@@ -2125,24 +2127,25 @@ The server has one root router and two API routers. `listen()` calls `mount()`, 
 
 - The content API router has the prefix `api.rest.prefix` (default `/api`).
 - The admin API router has no prefix. Each admin router sets its own prefix.
-- The root router holds `/_health` (always 204) and routes passed as an array to `strapi.server.routes()`, such as the `strapi::public` routes.
+- The root router holds `/_health` (always 204) and routes passed as an array to `strapi.server.routes()`, such as the `strapi::public` routes and the routes of an API router declared as an array.
 
-In the bootstrap phase, `server.initRouting()` calls [`register-routes.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/core/src/services/server/register-routes.ts). It registers admin routes, then API routes, then plugin routes, then the OpenAPI route. A router can be an object or a factory. Strapi calls a factory with `{ strapi }` and writes the result back on the module. Then `strapi.server.routes(router)` sends the router to the API router that matches `router.type`.
+In the bootstrap phase, `server.initRouting()` calls [`register-routes.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/core/src/services/server/register-routes.ts). It registers admin routes, then API routes, then plugin routes, then the OpenAPI route. A router can be an object or a factory. Strapi calls a factory with `{ strapi }` and writes the result back on the module. Then `strapi.server.routes(router)` sends a router object to the API router that matches `router.type`, and an array of routes to the root router.
 
-| Source                                   | `type`               | Router prefix               | Example                                        |
-| ---------------------------------------- | -------------------- | --------------------------- | ---------------------------------------------- |
-| Admin package (`strapi.admin.routes`)    | `admin` if not set   | `/admin` if not set         | `POST /admin/login`                            |
-| App API (`src/api/<name>/routes`)        | always `content-api` | the router `prefix`, if any | `GET /api/articles`                            |
-| Plugin router with `type: 'content-api'` | `content-api`        | `/<pluginName>` if not set  | `GET /api/upload/files`                        |
-| Plugin router without `type`             | `admin`              | `/<pluginName>` if not set  | `GET /content-manager/collection-types/:model` |
+| Source                                          | `type`                                               | Router prefix               | Example                                        |
+| ----------------------------------------------- | ---------------------------------------------------- | --------------------------- | ---------------------------------------------- |
+| Admin package (`strapi.admin.routes`)           | `admin` if not set                                   | `/admin` if not set         | `POST /admin/login`                            |
+| App API router object (`src/api/<name>/routes`) | always `content-api`, even if it sets another `type` | the router `prefix`, if any | `GET /api/articles`                            |
+| App API router declared as an array             | `api`: the routes go on the root router              | none                        | `GET /<route path>`                            |
+| Plugin router with `type: 'content-api'`        | `content-api`                                        | `/<pluginName>` if not set  | `GET /api/upload/files`                        |
+| Plugin router without `type`                    | `admin`                                              | `/<pluginName>` if not set  | `GET /content-manager/collection-types/:model` |
 
 Plugin routes given as a plain array get the type `admin` and the prefix `/<pluginName>`. A route that has a `config.prefix` key skips the router prefix and goes on the API router directly. The users-permissions plugin sets `prefix: ''` on its auth routes, so the login route is `POST /api/auth/local`, not `/api/users-permissions/auth/local`.
 
-For each route, the registration step also:
+For each route, except the routes of an API router declared as an array, the registration step also:
 
 - sets `route.info` to `{ apiName }` or `{ pluginName }` (`pluginName: 'admin'` for the admin package);
 - generates `config.auth.scope` when the handler is a string (see [Route config](#route-config));
-- for API and plugin routes, merges the extra params from `strapi.contentAPI.addQueryParams()` and `addInputParams()` into `route.request`.
+- for `content-api` routers of APIs and plugins, merges the extra params from `strapi.contentAPI.addQueryParams()` and `addInputParams()` into `route.request`. Admin routers, including a plugin router declared as a plain array, never get them. A param added after `initRouting()` reaches no route. In development, Strapi logs one warning per late param when it is added ([`content-api/index.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/core/src/services/content-api/index.ts)).
 
 So the routers of a module change shape at this step: before it, a router is an object or a factory; after it, every router is an object. A plugin router declared as a plain array stays an array, and so does an API router file that exports an array of routes. Strapi passes such an API array to `strapi.server.routes()` as is, so its routes go on the root router: no `/api` prefix, no `apiName` and no generated scope. To read the routes of a module router in any phase, use `routesOf` and `isBuiltRouter` from [`@strapi/utils`](https://github.com/strapi/strapi/blob/develop/packages/core/utils/src/module-routers.ts). `routesOf` returns an array of routes as is and never calls a factory: it returns the routes a factory exposes as `.routes` (the factories of `createContentApiRoutesFactory` do), or none. For a router object without routes, such as a router file that exports `{}`, it returns none.
 
@@ -2160,6 +2163,7 @@ The route manager in [`routing.ts`](https://github.com/strapi/strapi/blob/develo
 | `config.policies`     | Policy names or `{ name, config }` objects.                                                                                 |
 | `config.middlewares`  | Middleware UIDs, `{ name, config }` objects, or functions.                                                                  |
 | `request`, `response` | Zod schemas. See [Validation and sanitization](#validation-and-sanitization).                                               |
+| `responseStatus`      | Success status for the OpenAPI document (`201`, `204`, ...). It does not change the status that the handler sends.          |
 
 For a string handler, the generated scope is the handler prefixed with the module namespace, unless the handler already starts with it. In `src/api/article`, `article.find` gets the scope `api::article.article.find`. In the admin package, `admin.init` gets `admin::admin.init`. A scope set in the route wins. The scope has the same format as a Content API permission action, which is how the permission check matches a route.
 
@@ -2349,6 +2353,8 @@ flowchart TD
 | `media`          | `morphOne` or `morphMany` to `plugin::upload.file`, `morphBy: 'related'` | The join table of the `related` attribute of the file model (`files_related_mph`) |
 | `component`      | `oneToOne` (single) or `oneToMany` (repeatable) to the component UID     | The `<collection>_cmps` join table                                                |
 | `dynamiczone`    | `morphToMany`                                                            | The same `<collection>_cmps` table. `component_type` holds the component UID.     |
+
+Before the transform, `Strapi.bootstrap()` calls [`validateDynamicZoneComponents()`](https://github.com/strapi/strapi/blob/develop/packages/core/core/src/utils/validate-dynamic-zone-components.ts). The `morphToMany` of a dynamic zone has no target, so the database metadata never checks the component UIDs it lists. A `component` attribute has a target, and `loadModels()` throws `Metadata for "<uid>" not found` when it is missing. The check gives dynamic zones the same guarantee: when a dynamic zone lists a component that is not registered, boot stops with `Dynamic zone attribute "<attribute>" of "<schema uid>" references an unknown component: "<component uid>"`. A dynamic zone without a `components` array stops boot too, with `Dynamic zone attribute "<attribute>" of "<schema uid>" must list its components in an array`.
 
 The transform also does these things:
 
@@ -2723,10 +2729,11 @@ A future flag gates a feature that has not shipped yet. Enabling one means the f
 
 The flags Strapi declares are listed in `FeaturesFutureFlags` ([`features.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/types/src/core/config/features.ts)):
 
-| Flag                            | Gates                                                                                                                     |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `experimental_firstPublishedAt` | The `firstPublishedAt` attribute on draft and publish content                                                             |
-| `unstableCustomOrder`           | The [custom order](../packages/core/content-manager/07-custom-order.md) of collection type entries in the Content Manager |
+| Flag                             | Gates                                                                                                                     |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `experimental_firstPublishedAt`  | The `firstPublishedAt` attribute on draft and publish content                                                             |
+| `unstableCustomOrder`            | The [custom order](../packages/core/content-manager/07-custom-order.md) of collection type entries in the Content Manager |
+| `unstableMediaLibraryAssetUsage` | The `isUsed` filter of the Media Library, based on the [asset usage](../packages/core/upload/index.md#asset-usage)        |
 
 The type also accepts any other string key, so a plugin can read its own flag without changing `@strapi/types`.
 
@@ -3810,14 +3817,23 @@ Set `API_TEST_PROFILE` to a file path to get one JSON line per timed step (each 
 
 [CONTRIBUTING.md](https://github.com/strapi/strapi/blob/develop/CONTRIBUTING.md) describes how to generate the app for each database and how to run the suite for the Enterprise Edition with `STRAPI_LICENSE`.
 
-### CLI tests
-
-The CLI tests live in `tests/cli/`. They use Jest. They share the app template, the utilities and the runner (`tests/scripts/run-tests.js`) with the E2E tests.
+The suite moves to `tests-next/api/` domain by domain. The migrated domains (`core/database`, `core/review-workflows`) run with Vitest, one app per test file. EE-only tests run only with `STRAPI_TEST_EDITION=ee` and a `STRAPI_LICENSE`. See the [api README](https://github.com/strapi/strapi/blob/develop/tests-next/api/README.md).
 
 ```bash
-yarn test:cli
-yarn test:cli:debug    # with debug output
-yarn test:cli:update   # update snapshots
+yarn workspace @strapi/tests-api test                                   # SQLite, CE
+STRAPI_TEST_EDITION=ee yarn workspace @strapi/tests-api test tests/core  # EE, needs STRAPI_LICENSE
+```
+
+### CLI tests
+
+The CLI tests live in `tests-next/cli/`. They use Vitest and run the CLI in a child process. Each test file generates its own empty app, adds content types with the scaffolders and data with the seeders of `@strapi/tests-shared`. See the [tests-next README](https://github.com/strapi/strapi/blob/develop/tests-next/README.md).
+
+Run `yarn build` first: the generated apps run the workspace packages from their `dist`.
+
+```bash
+yarn nx run @strapi/tests-cli:test                            # SQLite
+TESTS_DATABASE=postgres yarn nx run @strapi/tests-cli:test
+TESTS_DATABASE=mysql yarn nx run @strapi/tests-cli:test
 ```
 
 ### E2E tests
@@ -6003,7 +6019,7 @@ The package has one entry point per runtime. `./strapi-admin` is the React code,
 
 #### `StrapiApp`
 
-`StrapiApp` in [`admin/src/StrapiApp.tsx`](https://github.com/strapi/strapi/blob/develop/packages/core/admin/admin/src/StrapiApp.tsx) is the admin application object. `renderAdmin` creates it with the plugins that the admin build collects. It runs each plugin `register` and then `bootstrap`, loads the translations, and renders. During `register`, plugins call methods such as `registerPlugin`, `addMenuLink`, `addSettingsLink`, `addReducers`, `addMiddlewares`, `createHook`, `registerHook` and `unstable_addRequestHeaders`. The app also holds the `router`, the `widgets` and the `customFields` APIs. Read [Request headers](./request-headers.md) for the headers that plugins add to admin requests.
+`StrapiApp` in [`admin/src/StrapiApp.tsx`](https://github.com/strapi/strapi/blob/develop/packages/core/admin/admin/src/StrapiApp.tsx) is the admin application object. `renderAdmin` creates it with the plugins that the admin build collects. It runs each plugin `register` and then `bootstrap`, loads the translations, and renders. During `register`, plugins call methods such as `registerPlugin`, `addMenuLink`, `addSettingsLink`, `addReducers`, `addMiddlewares`, `createHook`, `registerHook` and `unstable_addRequestHeaders`. Plugins add columns and filters to the API tokens, roles, users and audit logs lists with two hooks. Read [Settings list columns and filters](./list-extensions.md). The app also holds the `router`, the `widgets` and the `customFields` APIs. Read [Request headers](./request-headers.md) for the headers that plugins add to admin requests.
 
 #### Shared UI and state
 
@@ -6023,7 +6039,7 @@ The `ee/admin` and `ee/server` folders hold the Enterprise code, with their own 
 
 #### Built-in features
 
-The admin part ships features that plugins can use or extend. The [guided tour](./guided-tour.md) teaches new users the panel. The [NPS survey](./features/nps.md) collects feedback. The [admin telemetry](./features/telemetry.md) sends usage events from the browser with `useTracking`. The home page shows widgets, and plugins add their own with `app.widgets.register`.
+The admin part ships features that plugins can use or extend. The [guided tour](./guided-tour.md) teaches new users the panel. The [NPS survey](./features/nps.md) collects feedback. The [admin telemetry](./features/telemetry.md) sends usage events from the browser with `useTracking`. The home page shows widgets, and plugins add their own with `app.widgets.register`. A widget can declare `roles` (role codes, such as `strapi-super-admin`) and `permissions`. The home page shows it only when the user has at least one of its `roles` and all of its `permissions`. A widget without `roles` or `permissions` skips that check. [`pages/Home/HomePage.tsx`](https://github.com/strapi/strapi/blob/develop/packages/core/admin/admin/src/pages/Home/HomePage.tsx) applies both checks, with the role check in [`utils/widgetVisibility.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/admin/admin/src/utils/widgetVisibility.ts).
 
 ### Related
 
@@ -6036,6 +6052,106 @@ The admin part ships features that plugins can use or extend. The [guided tour](
 - [`@strapi/permissions`](../permissions/index.md): the engine behind admin RBAC.
 - [`@strapi/content-manager`](../content-manager/index.md): the main plugin that extends the admin panel.
 - [Server-side telemetry](../core/telemetry.md): the server counterpart of the admin telemetry.
+
+---
+
+## Settings list columns and filters
+
+Plugins add columns and filters to four Settings lists, `api-tokens`, `roles`, `users` and `audit-logs`, with two waterfall hooks. They work like the Content Manager list view hooks `Admin/CM/pages/ListView/inject-column-in-table` and `Admin/CM/pages/ListView/inject-in-filters`. The lists run them with [`useSettingsListExtensions`](https://github.com/strapi/strapi/blob/develop/packages/core/admin/admin/src/hooks/useSettingsListExtensions.ts). With no handler, the lists are unchanged.
+
+Both hooks are experimental, hence the `unstable_` prefix on their names and on the exported types (`unstable_InjectSettingsListColumnsArgs`, `unstable_InjectSettingsListFiltersArgs`, `unstable_InjectableSettingsListHeader`, `unstable_InjectableSettingsListFilter`, `unstable_InjectableSettingsListToolbarFilter`, `unstable_SettingsListToolbarFilterProps`), and on `unstable_SettingsListToolbarSelect`. They can change in a minor release.
+
+### Columns
+
+`Admin/Settings/pages/ListPage/unstable_inject-column-in-table` gets `{ list, displayedHeaders }` and returns it. A plugin adds, moves or removes headers. A header it adds renders its cell with `cellFormatter`.
+
+```tsx
+app.registerHook(
+  'Admin/Settings/pages/ListPage/unstable_inject-column-in-table',
+  ({ list, displayedHeaders }: InjectSettingsListColumnsArgs) => {
+    if (list !== 'users') {
+      return { list, displayedHeaders };
+    }
+
+    const index = displayedHeaders.findIndex(({ name }) => name === 'email');
+    const team = {
+      name: 'my-plugin.team',
+      label: { id: 'my-plugin.users.team', defaultMessage: 'Team' },
+      cellFormatter: (user) => <TeamChip user={user} />,
+    };
+
+    return {
+      list,
+      displayedHeaders: [
+        ...displayedHeaders.slice(0, index + 1),
+        team,
+        ...displayedHeaders.slice(index + 1),
+      ],
+    };
+  }
+);
+```
+
+- `list` types the rows: after `list === 'users'`, `cellFormatter` gets a user.
+- Give plugin headers a name no core column uses, for example prefixed with the plugin id: a header named like a core column renders the core cell.
+- `label` is a string or a message descriptor. Plugin headers are never sortable: the server sorts on its own fields only.
+- The hook returns the whole header list, like the Content Manager hook: a handler that drops core headers removes those columns. Keep the core headers and add yours.
+- The core headers, in order: `api-tokens` `name`, `description`, `createdAt`, `lastUsedAt`; `audit-logs` `action`, `date`, `user`; `roles` `name`, `description`, `usersCount`; `users` `firstname`, `lastname`, `email`, `roles`, `username`, `isActive`.
+
+### Filters
+
+`Admin/Settings/pages/ListPage/unstable_inject-in-filters` gets `{ list, displayedFilters }` and returns it, as `Admin/CM/pages/ListView/inject-in-filters` does. A filter takes one of two shapes.
+
+A filter on a field of the core model joins the list's Filters popover and is sent in `filters`, as in the Content Manager. This works on `users`, `roles` and `audit-logs`. On `roles` the popover only shows once a plugin adds a filter, and its filters apply together with the search. `api-tokens` has no popover: its route lists every token and reads no query, so the page ignores filters of this shape.
+
+A filter the core model does not have, such as a space, uses `placement: 'toolbar'`. It renders on the right of the toolbar, like the Content Manager locale picker. The plugin gives a `Component`: core passes it `value` and `onChange` and keeps the URL in sync, and the component loads its own options with hooks, usually rendering `unstable_SettingsListToolbarSelect`:
+
+```tsx
+import { unstable_SettingsListToolbarSelect as SettingsListToolbarSelect } from '@strapi/admin/strapi-admin';
+import type { unstable_SettingsListToolbarFilterProps as ToolbarFilterProps } from '@strapi/admin/strapi-admin';
+
+const TeamFilter = (props: ToolbarFilterProps) => {
+  const { data: teams, isLoading } = useGetTeamsQuery();
+
+  return (
+    <SettingsListToolbarSelect
+      {...props}
+      label={{ id: 'my-plugin.team', defaultMessage: 'Team' }}
+      placeholder={{ id: 'my-plugin.team.all', defaultMessage: 'All teams' }}
+      options={(teams ?? []).map(({ slug, name }) => ({ label: name, value: slug }))}
+      isLoading={isLoading}
+    />
+  );
+};
+
+app.registerHook(
+  'Admin/Settings/pages/ListPage/unstable_inject-in-filters',
+  ({ list, displayedFilters }: InjectSettingsListFiltersArgs) => ({
+    list,
+    displayedFilters: [
+      ...displayedFilters,
+      { placement: 'toolbar', pluginId: 'my-plugin', name: 'team', Component: TeamFilter },
+    ],
+  })
+);
+```
+
+- The value goes to the URL and the list request as `plugins[<pluginId>][<name>]`, for example `plugins[my-plugin][team]=blue`, apart from `filters`, which the server validates against the core model.
+- The hook is experimental: the shape of a toolbar filter can change in a minor release.
+- `unstable_SettingsListToolbarSelect` keeps a value from the URL while `isLoading` is true, and clears it once the options are loaded if no option has it (for example from an old link). Pass `isLoading` while the options load, or a value from the URL is cleared before they arrive.
+- `placeholder` is the option that clears the filter. Picking an option brings a paginated list back to its first page.
+- The plugin applies the value on the server. A middleware on the list route reads `plugins[<pluginId>]` and keeps it for the request, and a scope registered with `strapi.db.unstable_scopes` turns it into a `where` condition. Read [Query scopes](../database/05-query-scopes.md). The four list routes and the audit logs export drop `plugins` before they query the database.
+- Attach the middleware to the routes (for example in their `config.middlewares`) rather than comparing `ctx.path`: the Users and Roles pages request `/admin/users/` and `/admin/roles/`, with a trailing slash.
+- The options of the audit logs "User" filter come from `GET /admin/audit-logs/users`, which reads the authors' ids with a raw query on the join table. A scope on `admin::audit-log` does not narrow that list; a scope on `admin::user` narrows the users it then loads.
+- The audit logs export streams its rows after the controller returned. It reads them in the request's async context, so a scope that reads an `AsyncLocalStorage` store or `strapi.requestContext` applies to the export as it does to the list.
+- The audit logs export sends `plugins` too, but its continuation token and its audit event only cover `filters`. A plugin enforces its own scope on the server and never trusts `plugins`.
+- The lists only send the values of registered dropdowns: a link with a `plugins` value no dropdown reads does not filter anything.
+- The API tokens page keeps `plugins` when it sets its default sort. When a plugin filter matches no token, it says so and offers to clear the filters, instead of inviting to create the first token.
+
+### Related
+
+- [Filters](./filters.md): the core filter bar, stored under `filters` in the URL.
+- [`@strapi/admin`](./index.md): `StrapiApp`, `registerHook` and the other registration APIs.
 
 ---
 
@@ -8942,7 +9058,7 @@ CTB does not store schemas in the database. A content type of an API lives in `s
 
 #### Schema builder
 
-`createBuilder()` in [`services/schema-builder`](https://github.com/strapi/strapi/tree/develop/packages/core/content-type-builder/server/src/services/schema-builder) copies the current `strapi.contentTypes` and `strapi.components` into an in-memory model. It offers create, edit and delete methods for both. `writeFiles()` flushes every changed schema to disk. `rollback()` restores the previous files. If a write fails, the builder waits for the other writes to settle, rolls back, and the service throws `Invalid schema edition`. When a component changes category, its uid changes too. `writeFiles()` then calls `renameComponentRows()`, which rewrites the stored uid in one transaction: `component_type` in the `*_cmps` join tables and the type column of the polymorphic tables, for example `related_type` in `files_related_mph` for media. This runs before the reload, while `strapi.db.metadata` still locates those tables. If the rewrite fails, the builder rolls back the files. `updateSchema` and the kind change of `editContentType` call `writeFiles({ renameComponentRows: false })` and then `renameComponentRows({ beforeCommit })`, which writes `groups.json` inside the row transaction, after the rewrite and before the commit. A failed folder commit therefore rolls the rows back as well, and the caller restores the files. The `beforeCommit` callback must not query the database: the transaction holds the only connection of a SQLite pool. If the database `COMMIT` itself fails after `groups.json` is written, `groups.json` keeps the new folder layout; this is harmless, because unknown uids are dropped when the file is read. Content-history versions keep the old uid in their JSON `data`, so a version saved before the move cannot be restored after it. The rewrite runs only against the database of the instance that saved the change: other databases that receive the new schema files (staging, production) lose the entries of the moved component at their next boot that syncs a schema change, unless the rename is replayed there.
+`createBuilder()` in [`services/schema-builder`](https://github.com/strapi/strapi/tree/develop/packages/core/content-type-builder/server/src/services/schema-builder) copies the current `strapi.contentTypes` and `strapi.components` into an in-memory model. It offers create, edit and delete methods for both. `writeFiles()` flushes every changed schema to disk. `rollback()` restores the files that `writeFiles()` changed: a save rejected before the write, for example by the relation pair check, writes no file, including the extension schema of a plugin content type. If a write fails, the builder waits for the other writes to settle, rolls back, and the service throws `Invalid schema edition`. When a component changes category, its uid changes too. `writeFiles()` then calls `renameComponentRows()`, which rewrites the stored uid in one transaction: `component_type` in the `*_cmps` join tables and the type column of the polymorphic tables, for example `related_type` in `files_related_mph` for media. This runs before the reload, while `strapi.db.metadata` still locates those tables. If the rewrite fails, the builder rolls back the files. `updateSchema` and the kind change of `editContentType` call `writeFiles({ renameComponentRows: false })` and then `renameComponentRows({ beforeCommit })`, which writes `groups.json` inside the row transaction, after the rewrite and before the commit. A failed folder commit therefore rolls the rows back as well, and the caller restores the files. The `beforeCommit` callback must not query the database: the transaction holds the only connection of a SQLite pool. If the database `COMMIT` itself fails after `groups.json` is written, `groups.json` keeps the new folder layout; this is harmless, because unknown uids are dropped when the file is read. Content-history versions keep the old uid in their JSON `data`, so a version saved before the move cannot be restored after it. The rewrite runs only against the database of the instance that saved the change: other databases that receive the new schema files (staging, production) lose the entries of the moved component at their next boot that syncs a schema change, unless the rename is replayed there.
 
 #### Batch update
 
@@ -11628,6 +11744,10 @@ dispatchTransferStep(action:"stream", step, data)
 dispatchTransferStep(action:"end", step)
 ```
 
+**Pull Streaming**
+
+On a pull, the server sends the stage data itself. It answers `start` with the `id` of the stage stream, then sends the data in messages that carry this `id`. It sends the next message only after the client answers the previous one with its `uuid`. The last message has `ended: true`. The server does not resend these messages. The first one can arrive in the same socket read as the answer to `start`, so the client listens for them before it sends `start`.
+
 **Retry Mechanism**
 During data transfer:
 
@@ -12215,7 +12335,7 @@ A query scope is a function that returns a `where` condition for a model. A plug
 
 A plugin uses a scope to narrow every query to the rows that a request may see. For example, a plugin keeps the rows of several groups in the same tables. A read sees the rows of its group and the shared rows, and a write changes only the rows of its group. The `type` in the scope context lets one scope return a different condition for reads and for writes.
 
-Code: [`src/query/scopes.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/database/src/query/scopes.ts) (registry), [`src/query/query-builder.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/database/src/query/query-builder.ts) (`processState` and `scopeJoin`), [`src/query/helpers/join.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/database/src/query/helpers/join.ts) (`Join.uid`, `idColumn` and `scope`). Tests: `src/query/__tests__/scopes.test.ts` and `tests/api/core/database/query-scopes.test.api.ts`.
+Code: [`src/query/scopes.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/database/src/query/scopes.ts) (registry), [`src/query/query-builder.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/database/src/query/query-builder.ts) (`processState` and `scopeJoin`), [`src/query/helpers/join.ts`](https://github.com/strapi/strapi/blob/develop/packages/core/database/src/query/helpers/join.ts) (`Join.uid`, `idColumn` and `scope`). Tests: `src/query/__tests__/scopes.test.ts` and `tests-next/api/tests/core/database/query-scopes.api-test.ts`.
 
 ### The contract
 
@@ -12355,6 +12475,7 @@ These paths are not fully scoped, or behave differently while a scope is active.
 - An update that changes a column that the read condition filters on moves the row out of the scope. The read-back of `em.update` then returns `null`. On a draft-and-publish type, the Document Service then creates a new hidden draft on each call. A scope must not filter reads on a column that its own writes can change.
 - A relation `set` deletes the links to targets that the scope hides, because the entity manager deletes every link that is not in the set through a query builder on the join table. The scope owner can scope the join table with a subquery of the visible targets, for example `{ tag_id: { $in: <subquery of visible tag ids> } }` for `articles_tags_lnk`, for `select` and `delete`.
 - Data transfer (`strapi export`, `strapi import` and `strapi transfer`) runs through the query builder. A scope that returns a condition there drops rows from the export, keeps hidden rows in the destination during a restore, and can make an import fail. A scope must return `null` outside a request.
+- A route that streams its response runs the stream after the request handler returned, outside the request's `AsyncLocalStorage` stores. It must bind its queries to the request context (`AsyncResource.bind`), as the audit logs export does, or its scopes read no store and return `null`.
 - Core writes with joins, for example relation ordering, see narrowed joins while a scope is active.
 - A raw `qb.join()` to a model table with no `uid` is not scoped. No core caller joins a model table this way.
 - Undo writes after a failed create or update (`entity-manager/index.ts`) run through scoped builders. If the write changed a column that a scope filters on, the undo matches no row.
@@ -12453,7 +12574,7 @@ The `email` service has three functions: `send`, `sendTemplatedEmail` and `getPr
 
 #### Routes
 
-The plugin has two route sets. The `content-api` route `POST /` sends an email. Its request body and response schemas come from an `EmailRouteValidator` and feed the generated OpenAPI document; the body schema describes the documented fields (`from`, `to`, `cc`, `bcc`, `replyTo`, `subject`, `text`, `html`) and accepts any other key as a provider option. The `send` controller does not validate against that schema: it answers `400 ValidationError` only when the body is not a JSON object (an array; the JSON body parser already answers 400 for a top-level primitive or `null`) and passes every field to the provider unchanged. A malformed field gets whatever the provider answers. The admin `POST /` route shares this controller. The `admin` routes are `send`, `test`, `settings` and `verify`. The settings page calls only `test`, `settings` and `verify`; `send` is not used by the admin UI. All four require the `plugin::email.settings.read` permission, which `bootstrap` registers in the admin action provider.
+The plugin has two route sets. The `content-api` route `POST /` sends an email. Its request body and response schemas come from an `EmailRouteValidator` and feed the generated OpenAPI document; the body schema describes the documented fields (`from`, `to`, `cc`, `bcc`, `replyTo`, `subject`, `text`, `html`) and accepts any other key as a provider option. Only `to` is required. `from` takes an address string or an address object (`{ name, address }` for nodemailer, `{ name, email }` for SendGrid; other keys are kept). `to`, `cc`, `bcc` and `replyTo` take an address or a list of them; `subject` and `text` are optional so html-only and template sends match. The `send` controller does not validate against that schema: it answers `400 ValidationError` only when the body is not a JSON object (an array; the JSON body parser already answers 400 for a top-level primitive or `null`) and passes every field to the provider unchanged. A malformed field gets whatever the provider answers. The admin `POST /` route shares this controller. The `admin` routes are `send`, `test`, `settings` and `verify`. The settings page calls only `test`, `settings` and `verify`; `send` is not used by the admin UI. All four require the `plugin::email.settings.read` permission, which `bootstrap` registers in the admin action provider.
 
 #### Rate limit middleware
 
@@ -12500,6 +12621,8 @@ The package focuses on using a limited set of external dependencies to keep a li
 #### [Zod](https://github.com/colinhacks/zod)
 
 Route objects carry Zod schemas on `route.request` and `route.response`. Assemblers convert those schemas into OpenAPI parameters, request bodies, and response objects via `z.toJSONSchema` (see `src/utils/zod.ts` and the `ComponentsWriter` post-processor).
+
+The responses assembler puts `route.response` under the status in `route.responseStatus`, or under `200` when the route sets no status. A route that sets `responseStatus` without `response` gets a response with no content, for example `204` on the core `delete` routes.
 
 :::info
 Keeping schemas on routes avoids leaking OpenAPI domain logic into Strapi core.
@@ -15605,9 +15728,9 @@ The object `init` returns has the following methods:
 - `isPrivate()` (optional): whether files need a signed URL. Without it, files are public.
 - `getSignedUrl(file)` (optional): returns `{ url }`, called only when `isPrivate()` returns `true`. Besides stored files, it signs the URLs the plugin finds in rich text and blocks. For those, the file has only `url`, `hash`, `ext` and `provider`, taken from the URL.
 
-Each method can answer synchronously or with a promise. `upload`, `uploadStream`, `delete` and `getSignedUrl` get the method's entry of the `actionOptions` config as their second argument. `checkFileSize` gets `{ sizeLimit }` instead, and `replace` and `replaceStream` get the old file. Members outside this list are allowed. The plugin wraps every member of the object in an async function, so `strapi.plugin('upload').provider` is not the object `init` returns.
+Each method can answer synchronously or with a promise. `upload`, `uploadStream`, `delete` and `getSignedUrl` get the method's entry of the `actionOptions` config as their second argument. `checkFileSize` gets `{ sizeLimit }` instead, and `replace` and `replaceStream` get the old file. Members outside this list are allowed. The plugin wraps every member that is a function in an async function and ignores the other members, so `strapi.plugin('upload').provider` is not the object `init` returns.
 
-Omit the members you do not implement, and never set one to `undefined`, as in `uploadStream: canStream ? uploadStream : undefined`. The plugin wraps every own key of the object, so an `undefined` member becomes a function that throws when called, and it hides the plugin's default for `isPrivate`, `getSignedUrl` and `checkFileSize`.
+Omit the members you do not implement, and never set one to `undefined`, as in `uploadStream: canStream ? uploadStream : undefined`. The plugin ignores a member that is not a function, so an `undefined` member is treated as missing: a missing `uploadStream` falls back on `upload`, and the plugin keeps its default for `isPrivate`, `getSignedUrl` and `checkFileSize`. Omitting the member states that intent directly and keeps the object's type honest.
 
 #### Typing a provider
 
@@ -16795,6 +16918,12 @@ The `image-manipulation` service uses `sharp`. It checks that a file is a valid 
 
 A provider can return `true` from `isPrivate()` and implement `getSignedUrl(file)`. In that case, `signFileUrlsOnDocumentService` adds a document service middleware. The middleware signs the file URLs in the results and removes signatures from the data that callers write.
 
+#### Asset usage
+
+An asset is used when at least one row of the join table of the file `related` relation (`files_related_mph` by default) references it. This covers media fields of content types, and media fields inside components and dynamic zones, because each component has its own row. Drafts, published versions and every locale count, and the permissions of the viewer are ignored. `getUsedFileIdsSubquery` in `server/src/services/file.ts` holds this definition. With the `unstableMediaLibraryAssetUsage` [future flag](../../../architecture/10-future-flags.md), the admin files list accepts an `isUsed` filter that uses it.
+
+A component row that outlives its entry keeps its media references, so its assets still count as used. The Document Service cleans them up when it deletes an entry, but `strapi.db.query(uid).deleteMany` does not ([#25852](https://github.com/strapi/strapi/pull/25852)), and existing databases can already hold such rows. Whether usage should ignore them must be decided before the future flag is removed.
+
 #### Admin part
 
 The admin entry adds the Media Library menu link and its settings page, registers the `media` field input, and registers the `media-library` dialog component. `bootstrap` on the server registers the permission actions, for example `plugin::upload.assets.create`, and the webhook events. The redesigned Media Library is the default. The `useLegacyMediaLibrary` key in `config/features` selects the legacy one from `admin/src/legacy`.
@@ -17835,8 +17964,39 @@ Provides a reusable Vitest configuration for the Strapi monorepo unit tests. Int
 ### Key concepts
 
 - **Unit test preset**: Exports `unitPreset` from `vitest-config/presets/unit`. Merge it with package-specific `defineConfig()`. See [README](https://github.com/strapi/strapi/blob/develop/packages/utils/vitest-config/README.md).
+- **Type checking**: The preset does not type-check tests, so `expectTypeOf` assertions run as no-ops, and some packages' tsconfigs, such as `@strapi/utils`'s, exclude `__tests__`, so `tsc` doesn't check them either. A package opts in as [`@strapi/utils`](https://github.com/strapi/strapi/blob/develop/packages/core/utils/vitest.config.ts) does. A wrong type assertion then fails `yarn test:unit:vitest`. See [Opting in to type checking](#opting-in-to-type-checking).
 - **Peer dependency**: Requires `vitest >= 4.0.0` in the consumer's environment.
 - **Used by**: Internal packages in the monorepo reference this in their vitest configs.
+
+### Opting in to type checking
+
+Vitest 4 leaves `test.typecheck.enabled` at `false`, and setting `include` alone does not turn it on. Without `test.typecheck.tsconfig`, the check reads the package's `tsconfig.json`, which may exclude the tests. Set all three options in `vitest.config.ts`:
+
+```ts
+export default mergeConfig(
+  unitPreset,
+  defineConfig({
+    test: {
+      root: __dirname,
+      typecheck: {
+        enabled: true,
+        tsconfig: './tsconfig.vitest.json',
+        include: ['**/*.vitest.test.ts'],
+      },
+    },
+  })
+);
+```
+
+Then add a `tsconfig.vitest.json` that covers the test files and resets `exclude`:
+
+```json
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/globals.d.ts", "src/**/*.vitest.test.ts"],
+  "exclude": []
+}
+```
 
 ### Related
 
